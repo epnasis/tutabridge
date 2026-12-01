@@ -426,7 +426,12 @@ pub(crate) async fn apply_mail_set_entry_create(
             if has_attachments {
                 None
             } else {
-                Some(crate::mail::mail_to_rfc2822(&mail, Some(d), &[]))
+                Some(crate::mail::mail_to_rfc2822(
+                    &mail,
+                    Some(d),
+                    // No attachments: nothing to load.
+                    crate::mail::AttachmentState::Loaded(&[]),
+                ))
             }
         });
         let mut stored = StoredMail {

@@ -78,6 +78,30 @@ the top-level header block, the bridge wrote it and exactly one copy exists.
   load. For mail not fetched yet they show `status=unknown` (true, not a
   guess); a full-body FETCH (`BODY.PEEK[]`) always carries the real verdict.
 
+### `X-Tutabridge-Attachments` (issue #26)
+
+Every rendition's SECOND header (after the authentication one), e.g.
+`state=pending; files=2; served=0; since=1764500000000; v=1`. Same
+guarantee and stripper as `X-Tutabridge-Authentication`. `files` =
+`Mail.attachments.len()`, `served` = parts in this message.
+
+- `complete`: served == files (a mail listing none is always `complete`).
+- `mismatch`: the loader returned a different number (self-send cache).
+- `pending`: a transient load error; `since` = `mails.attachments_pending`
+  (omitted when unknown, i.e. the legacy `1`). The retry pass replaces the
+  rendition: `complete` on success, `failed` when it gives up.
+- `failed`: a permanent error, or the retry gave up. Never replaced.
+- `not-loaded`: not attempted (header-only placeholder before a body fetch,
+  MCP text extraction).
+
+`mail_to_rfc2822` takes an `AttachmentState`, with no default, so every
+caller says which. The pending mark is written BEFORE rendering
+(`sync::attachment_state`) so the rendition carries its time. When the
+retry finds no details to re-render with, `restamp_attachments_header`
+replaces only the header line on the rendition it has. Backup exports a
+cached `pending` rendition restamped `failed`: no retry reaches a backup
+file, and an existing file is never rewritten.
+
 ### IMAP SEARCH: an error, never a false answer
 
 `imap/search.rs` reads a SEARCH exactly or not at all (issue #16): any
@@ -209,7 +233,8 @@ Each prefetch cycle retries pending mails that have a body in memory,
 backing off 60s doubling to 6h, and gives up after 10 attempts or 3 days
 pending — the age survives restarts, the attempt count does not. Any fetch
 that gets every attachment, or finds no details, clears the flag. A
-permanent error keeps the body without attachments.
+permanent error keeps the body without attachments. Clients read the state
+in `X-Tutabridge-Attachments` (above).
 
 ## Testing
 

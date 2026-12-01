@@ -18,7 +18,8 @@ const SCHEMA_VERSION: &str = "5";
 /// them. "2": every rendition carries `X-Tutabridge-Authentication`.
 /// "3": renditions carry Bcc when the mail has one (a reopened draft lost
 /// its Bcc recipients).
-const RENDITION_VERSION: &str = "3";
+/// "4": every rendition carries `X-Tutabridge-Attachments` (issue #26).
+const RENDITION_VERSION: &str = "4";
 
 #[derive(Debug, thiserror::Error)]
 pub enum StoreError {

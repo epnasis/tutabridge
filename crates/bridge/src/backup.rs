@@ -30,7 +30,7 @@
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use crate::mail::mail_to_rfc2822;
+use crate::mail::{mail_to_rfc2822, AttachmentState};
 use crate::store::LocalStore;
 use crate::tuta::{MailBackend, IMAP_DELIMITER};
 use tutasdk::entities::generated::tutanota::TutanotaFile;
@@ -134,22 +134,39 @@ pub async fn export_eml(
             // while a large mailbox is exported.
             let cached = tokio::task::block_in_place(|| local_store.read_eml(&eid));
             let (eml, from_cache) = match cached {
+                // A backup file is final: the retry a pending rendition
+                // promises will never reach it, so it says failed instead.
+                Ok(Some(c)) if crate::mail::rfc2822::says_attachments_pending(&c) => (
+                    crate::mail::rfc2822::restamp_attachments_header(
+                        &c,
+                        mail,
+                        AttachmentState::Failed,
+                    ),
+                    true,
+                ),
                 Ok(Some(c)) => (c, true),
                 _ => {
                     // Slow path: pull body + attachments from the server.
                     let details = backend.load_mail_details(mail).await.ok().flatten();
-                    let attachments_owned = match backend.load_attachments(mail).await {
-                        Ok(a) => a,
-                        Err(e) => {
-                            stats.errors.push(format!("{eid}: attachments: {e}"));
-                            Vec::new()
-                        }
-                    };
+                    let (attachments_owned, attachments_failed) =
+                        match backend.load_attachments(mail).await {
+                            Ok(a) => (a, false),
+                            Err(e) => {
+                                stats.errors.push(format!("{eid}: attachments: {e}"));
+                                (Vec::new(), true)
+                            }
+                        };
                     let refs: Vec<(&TutanotaFile, &[u8])> = attachments_owned
                         .iter()
                         .map(|(f, d)| (f, d.as_slice()))
                         .collect();
-                    let eml = mail_to_rfc2822(mail, details.as_ref(), &refs);
+                    // A backup file is final: no retry will complete it.
+                    let state = if attachments_failed {
+                        AttachmentState::Failed
+                    } else {
+                        AttachmentState::Loaded(&refs)
+                    };
+                    let eml = mail_to_rfc2822(mail, details.as_ref(), state);
                     tokio::time::sleep(INTER_FETCH_DELAY).await;
                     (eml, false)
                 }
@@ -486,6 +503,51 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_cached_pending_rendition_is_exported_as_failed() {
+        let (store, _tmp) = temp_store();
+        let mut mail = make_mail("Pend1--3-9", "Pending subject");
+        mail.attachments = vec![tutasdk::IdTupleGenerated::new(
+            mail._id.as_ref().unwrap().list_id.clone(),
+            mail._id.as_ref().unwrap().element_id.clone(),
+        )];
+        let pending = mail_to_rfc2822(
+            &mail,
+            Some(&make_details("<p>body</p>")),
+            AttachmentState::Pending { since_ms: Some(7) },
+        );
+        store.write_eml("Pend1--3-9", &pending).unwrap();
+        let mut mails = HashMap::new();
+        mails.insert("inbox_entries".to_string(), vec![mail]);
+        let backend = MockBackend {
+            folders: vec![folder("inbox", "inbox_entries", "INBOX")],
+            mails,
+            server_loads: std::sync::Mutex::new(0),
+        };
+        let out =
+            std::env::temp_dir().join(format!("tutabridge_backup_out_{}", rand::random::<u64>()));
+        let stats = export_eml(&backend, &store, &out, |_| {}).await.unwrap();
+        assert_eq!(stats.from_cache, 1);
+        let file = std::fs::read_dir(out.join("INBOX"))
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path();
+        let exported = std::fs::read_to_string(file).unwrap();
+        assert!(
+            exported
+                .contains("\r\nX-Tutabridge-Attachments: state=failed; files=1; served=0; v=1\r\n"),
+            "{exported}"
+        );
+        assert!(exported.starts_with("X-Tutabridge-Authentication: "));
+        assert!(!crate::mail::rfc2822::says_attachments_pending(&exported));
+        // The bridge's own cache keeps its pending copy for the retry pass.
+        assert!(crate::mail::rfc2822::says_attachments_pending(
+            &store.read_eml("Pend1--3-9").unwrap().unwrap()
+        ));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn export_writes_eml_tree_with_cache_and_server_paths() {
         let (store, _tmp) = temp_store();
 
@@ -499,7 +561,11 @@ mod tests {
         store
             .write_eml(
                 "Cached1--3-9",
-                &mail_to_rfc2822(&m_cached, Some(&make_details("<p>from cache</p>")), &[]),
+                &mail_to_rfc2822(
+                    &m_cached,
+                    Some(&make_details("<p>from cache</p>")),
+                    crate::mail::AttachmentState::Loaded(&[]),
+                ),
             )
             .unwrap();
 

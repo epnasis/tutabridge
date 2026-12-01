@@ -5,7 +5,7 @@ use tutasdk::entities::generated::tutanota::{Mail, MailAddress, MailDetails, Tut
 use crate::imap::search::{self, MsgView};
 use crate::labels::{LabelInfo, LabelRegistry};
 use crate::mail::rfc2822::{extract_headers, format_address, format_internal_date};
-use crate::mail::{mail_to_rfc2822, strip_html};
+use crate::mail::{mail_to_rfc2822, strip_html, AttachmentState};
 use crate::store::LocalStore;
 use crate::sync::MailStore;
 use crate::tuta::{FolderInfo, MailBackend};
@@ -1048,7 +1048,7 @@ impl ImapSession {
                     let rfc = mail_to_rfc2822(
                         &self.mails[idx].mail,
                         self.mails[idx].details.as_ref(),
-                        &[],
+                        AttachmentState::NotLoaded,
                     );
                     self.mails[idx].rfc2822 = Some(rfc);
                     self.mails[idx].body_loaded = true;
@@ -1079,37 +1079,47 @@ impl ImapSession {
                             // the body in memory for the syncer's retry pass; a
                             // permanent one ships and persists it body-only, or
                             // it would never be saved or searchable.
-                            let (atts, attachments_pending) = match self
+                            let (atts, attachments_pending, attachments_failed) = match self
                                 .backend
                                 .load_attachments(&mail)
                                 .await
                             {
-                                Ok(atts) => (atts, false),
+                                Ok(atts) => (atts, false, false),
                                 Err(e) if crate::sync::is_transient_attachment_error(&e) => {
-                                    (Vec::new(), true)
+                                    (Vec::new(), true, false)
                                 }
                                 Err(e) => {
                                     warn!(
                                             "Attachments of uid={} failed for good, serving the body alone: {e}",
                                             self.mails[idx].uid
                                         );
-                                    (Vec::new(), false)
+                                    (Vec::new(), false, true)
                                 }
                             };
                             let refs: Vec<(&TutanotaFile, &[u8])> =
                                 atts.iter().map(|(f, d)| (f, d.as_slice())).collect();
-                            let rfc = mail_to_rfc2822(&mail, Some(&details), &refs);
+                            let state = match &self.local_store {
+                                // Records the pending mark (set or cleared)
+                                // first, so the rendition carries its time.
+                                Some(ls) => crate::sync::attachment_state(
+                                    ls,
+                                    elem_id.as_deref(),
+                                    &refs,
+                                    attachments_pending,
+                                    attachments_failed,
+                                ),
+                                None if attachments_pending => {
+                                    AttachmentState::Pending { since_ms: None }
+                                }
+                                None if attachments_failed => AttachmentState::Failed,
+                                None => AttachmentState::Loaded(&refs),
+                            };
+                            let rfc = mail_to_rfc2822(&mail, Some(&details), state);
                             // Persist it like a prefetched body, so it survives a
                             // restart and SEARCH BODY finds it. Still waiting for
                             // attachments, it is persisted too, with the pending
                             // flag the syncer's retry pass completes it from.
                             if let (Some(eid), Some(ls)) = (&elem_id, &self.local_store) {
-                                // Set or cleared: a complete fetch ends a pending
-                                // state the database may still hold.
-                                if let Err(e) = ls.set_attachments_pending(eid, attachments_pending)
-                                {
-                                    warn!("Failed to record attachments pending {eid}: {e}");
-                                }
                                 if let Err(e) = ls.write_eml(eid, &rfc) {
                                     warn!("Failed to cache eml {eid}: {e}");
                                 } else if let Err(e) = ls.mark_has_details(eid) {
@@ -1761,10 +1771,9 @@ impl ImapSession {
             // below has a placeholder body, so the body still needs an
             // on-demand fetch the first time a client opens the message.
             let body_loaded = details.is_some() || sm.rfc2822.is_some() || old_rfc.is_some();
-            let rfc2822 = sm
-                .rfc2822
-                .or(old_rfc)
-                .unwrap_or_else(|| mail_to_rfc2822(&sm.mail, details.as_ref(), &[]));
+            let rfc2822 = sm.rfc2822.or(old_rfc).unwrap_or_else(|| {
+                mail_to_rfc2822(&sm.mail, details.as_ref(), AttachmentState::NotLoaded)
+            });
 
             self.mails.push(CachedMail {
                 mail: sm.mail,
@@ -4022,6 +4031,18 @@ mod tests {
         Arc<LocalStore>,
         Arc<MailStore>,
     ) {
+        on_demand_fetch_with(fail_attachments, false).await
+    }
+
+    async fn on_demand_fetch_with(
+        fail_attachments: bool,
+        for_good: bool,
+    ) -> (
+        Vec<String>,
+        Arc<MockBackend>,
+        Arc<LocalStore>,
+        Arc<MailStore>,
+    ) {
         use crypto_primitives::aes::Aes256Key;
         use crypto_primitives::key::GenericAesKey;
         use crypto_primitives::randomizer_facade::RandomizerFacade;
@@ -4033,13 +4054,15 @@ mod tests {
         let local_store =
             Arc::new(LocalStore::open(&tmp.join("s.db"), &tmp.join("mails"), key).unwrap());
 
-        let mail = make_mail("od", "subj", true);
+        let mut mail = make_mail("od", "subj", true);
+        mail.attachments = vec![IdTupleGenerated::new(test_id("files"), test_id("f1"))];
         local_store
             .upsert_mail_metadata(&crate::sync::mail_to_metadata(&mail, "inbox", 1))
             .unwrap();
         let backend = Arc::new(MockBackend::with_mails(vec![mail.clone()]));
         backend.add_details("od", make_details("<p>quokka</p>"));
         *backend.fail_attachments.lock().unwrap() = fail_attachments;
+        *backend.attachments_fail_for_good.lock().unwrap() = for_good;
         let store = MailStore::new();
         store.set_folder_list(vec![inbox_folder()]).await;
         store
@@ -4086,6 +4109,34 @@ mod tests {
         );
     }
 
+    /// The `X-Tutabridge-Attachments` value of mail "od", in memory and on
+    /// disk: they must agree, or a restart would serve another answer.
+    async fn attachments_state(store: &MailStore, local_store: &LocalStore) -> String {
+        let value = |rfc: &str| {
+            let head = rfc.split("\r\n\r\n").next().unwrap().to_string();
+            let fields: Vec<String> = head
+                .split("\r\n")
+                .filter_map(|line| line.strip_prefix("X-Tutabridge-Attachments: "))
+                .map(str::to_string)
+                .collect();
+            assert_eq!(fields.len(), 1, "{head}");
+            assert!(
+                head.starts_with("X-Tutabridge-Authentication: "),
+                "authentication stays first: {head}"
+            );
+            fields[0].clone()
+        };
+        let memory = value(
+            store.get_folder("inbox").await[0]
+                .rfc2822
+                .as_deref()
+                .unwrap(),
+        );
+        let disk = value(&local_store.read_eml("od").unwrap().unwrap());
+        assert_eq!(memory, disk);
+        memory
+    }
+
     #[tokio::test]
     async fn on_demand_body_fetch_with_failed_attachments_is_persisted_as_pending() {
         let (resp, _, local_store, store) = on_demand_fetch(true).await;
@@ -4099,6 +4150,55 @@ mod tests {
             .attachments_pending_in("inbox")
             .unwrap()
             .contains("od"));
+        // And the client is told so, with the time it went pending.
+        let since = local_store
+            .attachments_pending_since("od")
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            attachments_state(&store, &local_store).await,
+            format!("state=pending; files=1; served=0; since={since}; v=1")
+        );
+    }
+
+    #[tokio::test]
+    async fn a_prefetch_with_failing_attachments_says_pending() {
+        let (_, backend, local_store, store) = on_demand_fetch(true).await;
+        // Not fetched yet as far as the prefetch pass can tell.
+        local_store.delete_eml("od").unwrap();
+        local_store.set_attachments_pending("od", false).unwrap();
+        let mut cold = store.get_folder("inbox").await[0].clone();
+        cold.rfc2822 = None;
+        cold.details = None;
+        cold.attachments_pending = false;
+        store.set_folder("inbox", vec![cold]).await;
+        crate::sync::prefetch_details(
+            &store,
+            &local_store,
+            &*backend,
+            &inbox_folder(),
+            0,
+            &mut std::collections::HashMap::new(),
+        )
+        .await;
+        let since = local_store
+            .attachments_pending_since("od")
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            attachments_state(&store, &local_store).await,
+            format!("state=pending; files=1; served=0; since={since}; v=1")
+        );
+    }
+
+    #[tokio::test]
+    async fn a_permanent_on_demand_failure_says_failed() {
+        let (resp, _, local_store, store) = on_demand_fetch_with(true, true).await;
+        assert!(resp.last().unwrap().contains("OK"), "{resp:?}");
+        assert_eq!(
+            attachments_state(&store, &local_store).await,
+            "state=failed; files=1; served=0; v=1"
+        );
     }
 
     #[tokio::test]
@@ -4131,6 +4231,10 @@ mod tests {
             .attachments_pending_in("inbox")
             .unwrap()
             .is_empty());
+        assert_eq!(
+            attachments_state(&store, &local_store).await,
+            "state=complete; files=1; served=1; v=1"
+        );
     }
 
     #[tokio::test]
@@ -4166,6 +4270,10 @@ mod tests {
             .attachments_pending_in("inbox")
             .unwrap()
             .is_empty());
+        assert_eq!(
+            attachments_state(&store, &local_store).await,
+            "state=failed; files=1; served=0; v=1"
+        );
     }
 
     #[tokio::test]
@@ -4189,6 +4297,11 @@ mod tests {
             .attachments_pending_in("inbox")
             .unwrap()
             .is_empty());
+        // The pending rendition promised a retry; it must stop doing so.
+        assert_eq!(
+            attachments_state(&store, &local_store).await,
+            "state=failed; files=1; served=0; v=1"
+        );
     }
 
     #[tokio::test]
@@ -4237,6 +4350,10 @@ mod tests {
             .attachments_pending_in("inbox")
             .unwrap()
             .is_empty());
+        assert_eq!(
+            attachments_state(&store, &local_store).await,
+            "state=complete; files=1; served=1; v=1"
+        );
     }
 
     #[test]
@@ -4334,6 +4451,13 @@ mod tests {
             .unwrap()
             .is_empty());
         assert!(!store.get_folder("inbox").await[0].attachments_pending);
+        // No details to re-render with: the header alone is replaced.
+        assert_eq!(
+            attachments_state(&store, &local_store).await,
+            "state=failed; files=1; served=0; v=1"
+        );
+        let body = store.get_folder("inbox").await[0].rfc2822.clone().unwrap();
+        assert!(body.contains("Subject: subj"), "{body}");
     }
 
     #[tokio::test]
@@ -4360,6 +4484,10 @@ mod tests {
             .unwrap()
             .is_empty());
         assert!(local_store.has_eml("od"));
+        assert_eq!(
+            attachments_state(&store, &local_store).await,
+            "state=failed; files=1; served=0; v=1"
+        );
     }
 
     #[tokio::test]
@@ -4490,6 +4618,10 @@ mod tests {
             local_store.search_body("quokka").unwrap(),
             vec!["od".to_string()]
         );
+        assert_eq!(
+            attachments_state(&store, &local_store).await,
+            "state=failed; files=1; served=0; v=1"
+        );
     }
 
     #[tokio::test]
@@ -4511,6 +4643,10 @@ mod tests {
         assert_eq!(
             local_store.search_body("quokka").unwrap(),
             vec!["od".to_string()]
+        );
+        assert_eq!(
+            attachments_state(&store, &local_store).await,
+            "state=complete; files=1; served=1; v=1"
         );
     }
 
@@ -5188,9 +5324,33 @@ mod tests {
                     "Session key resolution failure (simulated)".to_string()
                 });
             }
-            // The mock has no attachment fixtures; the IMAP-session tests
-            // only exercise body/header paths.
-            Ok(Vec::new())
+            // One small file per attachment the mail lists.
+            Ok(_mail
+                .attachments
+                .iter()
+                .map(|id| {
+                    (
+                        tutasdk::entities::generated::tutanota::TutanotaFile {
+                            _id: Some(id.clone()),
+                            _permissions: test_id("file_perm"),
+                            _format: 0,
+                            _ownerEncSessionKey: None,
+                            name: "doc.pdf".to_string(),
+                            size: 3,
+                            mimeType: Some("application/pdf".to_string()),
+                            _ownerGroup: None,
+                            cid: None,
+                            _ownerKeyVersion: None,
+                            _kdfNonce: None,
+                            parent: None,
+                            subFiles: None,
+                            blobs: vec![],
+                            _errors: Default::default(),
+                        },
+                        b"PDF".to_vec(),
+                    )
+                })
+                .collect())
         }
         async fn list_folders(&self) -> Result<Vec<FolderInfo>, String> {
             Ok(self.folders.lock().unwrap().clone())
@@ -5438,8 +5598,10 @@ mod tests {
 
         let backend = Arc::new(MockBackend::with_mails(vec![m1.clone(), m2.clone()]));
         let store = MailStore::new();
-        let rfc1 = crate::mail::mail_to_rfc2822(&m1, Some(&d1), &[]);
-        let rfc2 = crate::mail::mail_to_rfc2822(&m2, Some(&d2), &[]);
+        let rfc1 =
+            crate::mail::mail_to_rfc2822(&m1, Some(&d1), crate::mail::AttachmentState::Loaded(&[]));
+        let rfc2 =
+            crate::mail::mail_to_rfc2822(&m2, Some(&d2), crate::mail::AttachmentState::Loaded(&[]));
         store.set_folder_list(vec![inbox_folder()]).await;
         store
             .set_folder(
