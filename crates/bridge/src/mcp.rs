@@ -35,7 +35,7 @@ use tokio::sync::watch;
 
 use crate::config::McpPermission;
 use crate::mail::rfc2822::{format_address, format_rfc2822_date};
-use crate::mail::{extract_body_text, mail_to_rfc2822};
+use crate::mail::{extract_body_text, mail_to_rfc2822, AttachmentState};
 use crate::store::LocalStore;
 use crate::sync::{MailStore, StoredMail};
 use crate::tuta::MailBackend;
@@ -396,7 +396,8 @@ async fn load_body_text(
     }
     match state.backend.load_mail_details(&stored.mail).await {
         Ok(Some(details)) => {
-            let rfc = mail_to_rfc2822(&stored.mail, Some(&details), &[]);
+            // Only the text is read from it.
+            let rfc = mail_to_rfc2822(&stored.mail, Some(&details), AttachmentState::NotLoaded);
             Some(extract_body_text(&rfc))
         }
         _ => None,

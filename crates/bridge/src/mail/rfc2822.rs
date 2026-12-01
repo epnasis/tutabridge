@@ -100,7 +100,62 @@ fn authentication_header_value(mail: &Mail, details: Option<&MailDetails>) -> St
     )
 }
 
-/// Whether a raw header line opens a field named [`AUTHENTICATION_HEADER`].
+/// The second header the bridge vouches for, with the same guarantee as
+/// [`AUTHENTICATION_HEADER`]: whether the message carries the attachments
+/// the Tuta mail lists (issue #26). Without it a message served before its
+/// attachments could be decrypted looks exactly like one that has none.
+pub const ATTACHMENTS_HEADER: &str = "X-Tutabridge-Attachments";
+
+/// Bumped whenever the value format of [`ATTACHMENTS_HEADER`] changes.
+const ATTACHMENTS_HEADER_VERSION: u32 = 1;
+
+/// What the caller of [`mail_to_rfc2822`] knows about the mail's attachments.
+/// There is no default: every rendition states which of these it is.
+#[derive(Clone, Copy)]
+pub enum AttachmentState<'a> {
+    /// The loader returned these parts.
+    Loaded(&'a [AttachmentPart<'a>]),
+    /// Loading failed with an error that may pass; the retry pass replaces
+    /// this rendition when they load, or marks it failed when it gives up.
+    /// `since_ms`: when the mail first went pending (Unix ms), if known.
+    Pending { since_ms: Option<i64> },
+    /// Loading failed for good, or the retry pass gave up; nothing will
+    /// add them to this rendition.
+    Failed,
+    /// Not attempted for this rendition (e.g. the header-only placeholder of
+    /// a mail whose body has not been fetched).
+    NotLoaded,
+}
+
+/// The value of [`ATTACHMENTS_HEADER`]. `files` is how many attachments the
+/// Tuta mail lists (`Mail.attachments`), `served` how many parts this message
+/// carries. `complete` means the two agree, `mismatch` that the loader
+/// returned a different number; a mail listing none is always `complete`.
+fn attachments_header_value(mail: &Mail, attachments: AttachmentState<'_>) -> String {
+    let files = mail.attachments.len();
+    let served = match attachments {
+        AttachmentState::Loaded(parts) => parts.len(),
+        _ => 0,
+    };
+    let (state, since) = match attachments {
+        _ if files == 0 && served == 0 => ("complete", None),
+        AttachmentState::Loaded(_) if served == files => ("complete", None),
+        AttachmentState::Loaded(_) => ("mismatch", None),
+        AttachmentState::Pending { since_ms } => ("pending", since_ms),
+        AttachmentState::Failed => ("failed", None),
+        AttachmentState::NotLoaded => ("not-loaded", None),
+    };
+    let since = since.map(|ms| format!("since={ms}; ")).unwrap_or_default();
+    format!("state={state}; files={files}; served={served}; {since}v={ATTACHMENTS_HEADER_VERSION}")
+}
+
+/// Whether a raw header line opens a field the bridge vouches for, and
+/// would be stripped as a copy of it.
+fn opens_bridge_field(line: &str) -> bool {
+    opens_field(line, AUTHENTICATION_HEADER) || opens_field(line, ATTACHMENTS_HEADER)
+}
+
+/// Whether a raw header line opens a field named `name`.
 ///
 /// Deliberately broader than RFC 5322, so that no reader finds a copy this
 /// misses:
@@ -110,8 +165,8 @@ fn authentication_header_value(mail: &Mail, details: Option<&MailDetails>) -> St
 ///   unfolds before splitting would join `Name` and a following ` : value`;
 /// - names compare after Unicode uppercasing, the rule the IMAP layer's
 ///   HEADER.FIELDS filter uses, under which a dotless `ı` matches `I`.
-fn opens_authentication_field(line: &str) -> bool {
-    let ours = AUTHENTICATION_HEADER.to_uppercase();
+fn opens_field(line: &str, name: &str) -> bool {
+    let ours = name.to_uppercase();
     line.split(is_line_break).any(|segment| {
         let name = segment.split(':').next().unwrap_or("");
         // Trim everything but visible ASCII: readers' trims differ (Python's
@@ -132,13 +187,53 @@ fn opens_authentication_field(line: &str) -> bool {
 /// "no code path writes a second copy" from an argument into a property of
 /// the output.
 pub(crate) fn prepend_authentication_header(message: &str, value: &str) -> String {
+    prepend_header(message, AUTHENTICATION_HEADER, value)
+}
+
+/// Replace the [`ATTACHMENTS_HEADER`] of a rendition already built, e.g. to
+/// mark a pending one failed when its details are no longer to be had. The
+/// authentication header stays the first header.
+pub(crate) fn restamp_attachments_header(
+    message: &str,
+    mail: &Mail,
+    attachments: AttachmentState<'_>,
+) -> String {
+    let stamped = prepend_header(
+        message,
+        ATTACHMENTS_HEADER,
+        &attachments_header_value(mail, attachments),
+    );
+    // Our own first line: one ASCII line, written by `mail_to_rfc2822`.
+    let ours = format!("{AUTHENTICATION_HEADER}: ");
+    match message
+        .split("\r\n")
+        .next()
+        .and_then(|first| first.strip_prefix(&ours))
+    {
+        Some(authentication) => prepend_authentication_header(&stamped, authentication),
+        None => stamped,
+    }
+}
+
+/// Whether a rendition says its attachments are still pending — a promise
+/// that only holds while the bridge's cache is the copy being read.
+pub(crate) fn says_attachments_pending(message: &str) -> bool {
+    let pending = format!("{ATTACHMENTS_HEADER}: state=pending;");
+    message
+        .split("\r\n\r\n")
+        .next()
+        .is_some_and(|head| head.split("\r\n").any(|line| line.starts_with(&pending)))
+}
+
+/// [`prepend_authentication_header`] for any field name.
+fn prepend_header(message: &str, name: &str, value: &str) -> String {
     let (head, body) = match message.find("\r\n\r\n") {
         Some(end) => message.split_at(end + 2),
         None => (message, ""),
     };
 
     let mut out = String::with_capacity(message.len() + 128);
-    out.push_str(&format!("{AUTHENTICATION_HEADER}: {value}\r\n"));
+    out.push_str(&format!("{name}: {value}\r\n"));
 
     // A matching field line takes its continuations with it. A matching
     // continuation line goes alone: what follows it still belongs to the
@@ -147,9 +242,9 @@ pub(crate) fn prepend_authentication_header(message: &str, value: &str) -> Strin
     for line in head.split_inclusive('\n') {
         let continuation = line.starts_with(' ') || line.starts_with('\t');
         if !continuation {
-            dropping_field = opens_authentication_field(line);
+            dropping_field = opens_field(line, name);
         }
-        if !dropping_field && !opens_authentication_field(line) {
+        if !dropping_field && !opens_field(line, name) {
             out.push_str(line);
         }
     }
@@ -304,7 +399,7 @@ pub(crate) fn field_names(raw: &str) -> Vec<&str> {
 pub fn mail_to_rfc2822(
     mail: &Mail,
     details: Option<&MailDetails>,
-    attachments: &[AttachmentPart<'_>],
+    attachments: AttachmentState<'_>,
 ) -> String {
     let mut msg = String::with_capacity(4096);
 
@@ -368,7 +463,11 @@ pub fn mail_to_rfc2822(
         .and_then(|d| d.body.compressedText.as_deref().or(d.body.text.as_deref()))
         .unwrap_or("<p>(No body available)</p>");
 
-    if attachments.is_empty() {
+    let parts: &[AttachmentPart<'_>] = match attachments {
+        AttachmentState::Loaded(parts) => parts,
+        _ => &[],
+    };
+    if parts.is_empty() {
         msg.push_str("Content-Type: text/html; charset=UTF-8\r\n");
         msg.push_str("Content-Transfer-Encoding: base64\r\n");
         msg.push_str("\r\n");
@@ -392,7 +491,7 @@ pub fn mail_to_rfc2822(
         msg.push_str(&base64_encode_body(body_text.as_bytes()));
         msg.push_str("\r\n");
 
-        for (file, data) in attachments {
+        for (file, data) in parts {
             msg.push_str(&format!("--{}\r\n", boundary));
             let mime = file
                 .mimeType
@@ -420,6 +519,12 @@ pub fn mail_to_rfc2822(
         msg.push_str(&format!("--{}--\r\n", boundary));
     }
 
+    // Both ours, authentication first.
+    let msg = prepend_header(
+        &msg,
+        ATTACHMENTS_HEADER,
+        &attachments_header_value(mail, attachments),
+    );
     prepend_authentication_header(&msg, &authentication_header_value(mail, details))
 }
 
@@ -481,14 +586,14 @@ fn header_address_tokens(addr: &MailAddress) -> Vec<String> {
     // Mapping first: `?` is one of the characters it produces.
     let mut address = printable_ascii(&addr.address).replace(ENCODED_WORD_START, "=_");
     address.truncate(MAX_ADDRESS_LEN);
-    let name = if opens_authentication_field(&addr.name) {
+    let name = if opens_bridge_field(&addr.name) {
         // Folded to the start of a line, it would be stripped as a copy of
         // our header; encoded, it can never look like one.
         encoded_word(&sanitize_header_line(&addr.name))
     } else {
         encode_header_value(&addr.name)
     };
-    if addr.name.is_empty() && !opens_authentication_field(&address) {
+    if addr.name.is_empty() && !opens_bridge_field(&address) {
         vec![address]
     } else if addr.name.is_empty() {
         // Same for a bare address: in angle brackets a line it starts opens
@@ -1048,7 +1153,7 @@ mod tests {
             _errors: Default::default(),
         };
 
-        let rfc = mail_to_rfc2822(&mail, None, &[]);
+        let rfc = mail_to_rfc2822(&mail, None, crate::mail::AttachmentState::Loaded(&[]));
 
         assert!(rfc.contains("Date: Wed, 25 Dec 2024 12:37:25 +0000\r\n"));
         assert!(rfc.contains("From: Alice <alice@tuta.com>\r\n"));
@@ -1164,7 +1269,11 @@ mod tests {
             },
         };
 
-        let rfc = mail_to_rfc2822(&mail, Some(&details), &[]);
+        let rfc = mail_to_rfc2822(
+            &mail,
+            Some(&details),
+            crate::mail::AttachmentState::Loaded(&[]),
+        );
 
         assert!(rfc.contains("From: sender@tuta.com\r\n"));
         assert!(rfc.contains("To: Bob <bob@example.com>, charlie@example.com\r\n"));
@@ -1281,7 +1390,11 @@ mod tests {
         };
         let data: &[u8] = b"PDFDA";
         let attachments: Vec<super::AttachmentPart> = vec![(&file, data)];
-        let rfc = mail_to_rfc2822(&mail, Some(&details), &attachments);
+        let rfc = mail_to_rfc2822(
+            &mail,
+            Some(&details),
+            crate::mail::AttachmentState::Loaded(&attachments),
+        );
 
         assert!(rfc.contains(
             "Content-Type: multipart/mixed; boundary=\"=_TutaBridge_list_att_elem_att\""
@@ -1413,13 +1526,21 @@ mod tests {
             contact: None,
             _errors: Default::default(),
         }];
-        let rfc = mail_to_rfc2822(&auth_mail("me@x.test"), Some(&details), &[]);
+        let rfc = mail_to_rfc2822(
+            &auth_mail("me@x.test"),
+            Some(&details),
+            crate::mail::AttachmentState::Loaded(&[]),
+        );
         assert!(rfc.contains("\r\nBcc: hidden@x.test\r\n"), "{rfc:?}");
     }
 
     #[test]
     fn authentication_header_is_first_and_carries_the_details_verdict() {
-        let rfc = mail_to_rfc2822(&auth_mail("a@x.test"), Some(&auth_details(1, "")), &[]);
+        let rfc = mail_to_rfc2822(
+            &auth_mail("a@x.test"),
+            Some(&auth_details(1, "")),
+            crate::mail::AttachmentState::Loaded(&[]),
+        );
         assert!(rfc.starts_with(
             "X-Tutabridge-Authentication: status=hard_fail; status-source=tuta-server; \
              encryption-auth=unknown; encryption-auth-source=tuta-client-decrypt; v=1\r\n"
@@ -1431,7 +1552,11 @@ mod tests {
         // Mail.authStatus is not what the web client's banner reads.
         let mut mail = auth_mail("a@x.test");
         mail.authStatus = Some(0);
-        let rfc = mail_to_rfc2822(&mail, Some(&auth_details(2, "")), &[]);
+        let rfc = mail_to_rfc2822(
+            &mail,
+            Some(&auth_details(2, "")),
+            crate::mail::AttachmentState::Loaded(&[]),
+        );
         assert!(authentication_fields(&rfc)[0].contains("status=soft_fail;"));
     }
 
@@ -1439,7 +1564,7 @@ mod tests {
     fn authentication_status_without_details_is_unknown() {
         let mut mail = auth_mail("a@x.test");
         mail.authStatus = Some(0);
-        let rfc = mail_to_rfc2822(&mail, None, &[]);
+        let rfc = mail_to_rfc2822(&mail, None, crate::mail::AttachmentState::Loaded(&[]));
         assert!(authentication_fields(&rfc)[0].contains("status=unknown;"));
     }
 
@@ -1473,7 +1598,7 @@ mod tests {
         let rfc = mail_to_rfc2822(
             &auth_mail("a@x.test"),
             Some(&auth_details(1, original)),
-            &[],
+            crate::mail::AttachmentState::Loaded(&[]),
         );
         let fields = authentication_fields(&rfc);
         assert_eq!(fields.len(), 1, "{rfc}");
@@ -1496,11 +1621,168 @@ mod tests {
         "\r\nX-Tutabridge-Authentication\r\n : status=authenticated",
     ];
 
+    fn attachments_fields(rfc: &str) -> Vec<&str> {
+        let head = rfc.split("\r\n\r\n").next().unwrap();
+        head.split("\r\n")
+            .filter(|line| line.to_uppercase().starts_with("X-TUTABRIDGE-ATTACHMENTS"))
+            .collect()
+    }
+
+    fn with_one_file(mut mail: Mail) -> Mail {
+        use tutasdk::IdTupleGenerated;
+        mail.attachments = vec![IdTupleGenerated::new(test_id("fl"), test_id("fe"))];
+        mail
+    }
+
+    #[test]
+    fn attachments_header_states_what_the_message_carries() {
+        let file = sample_file();
+        let part: [AttachmentPart; 1] = [(&file, b"x".as_slice())];
+        let mail = with_one_file(auth_mail("a@x.test"));
+        let cases = [
+            (
+                AttachmentState::Loaded(&part),
+                "state=complete; files=1; served=1; v=1",
+            ),
+            (
+                AttachmentState::Loaded(&[]),
+                "state=mismatch; files=1; served=0; v=1",
+            ),
+            (
+                AttachmentState::Pending {
+                    since_ms: Some(1764500000000),
+                },
+                "state=pending; files=1; served=0; since=1764500000000; v=1",
+            ),
+            (
+                AttachmentState::Pending { since_ms: None },
+                "state=pending; files=1; served=0; v=1",
+            ),
+            (
+                AttachmentState::Failed,
+                "state=failed; files=1; served=0; v=1",
+            ),
+            (
+                AttachmentState::NotLoaded,
+                "state=not-loaded; files=1; served=0; v=1",
+            ),
+        ];
+        for (state, expected) in cases {
+            let rfc = mail_to_rfc2822(&mail, None, state);
+            assert_eq!(
+                attachments_fields(&rfc),
+                vec![format!("{ATTACHMENTS_HEADER}: {expected}")],
+                "{rfc}"
+            );
+            assert!(rfc.starts_with(AUTHENTICATION_HEADER), "{rfc}");
+        }
+        // A mail listing no files lacks none, whatever the loader did.
+        let none = auth_mail("a@x.test");
+        for state in [AttachmentState::Failed, AttachmentState::NotLoaded] {
+            let rfc = mail_to_rfc2822(&none, None, state);
+            assert_eq!(
+                attachments_fields(&rfc),
+                vec![format!(
+                    "{ATTACHMENTS_HEADER}: state=complete; files=0; served=0; v=1"
+                )]
+            );
+        }
+    }
+
+    #[test]
+    fn restamping_replaces_the_one_attachments_header_and_keeps_the_rest() {
+        let mail = with_one_file(auth_mail("a@x.test"));
+        let pending = mail_to_rfc2822(
+            &mail,
+            Some(&auth_details(1, "")),
+            AttachmentState::Pending { since_ms: Some(5) },
+        );
+        let failed = restamp_attachments_header(&pending, &mail, AttachmentState::Failed);
+        assert_eq!(
+            attachments_fields(&failed),
+            vec![format!(
+                "{ATTACHMENTS_HEADER}: state=failed; files=1; served=0; v=1"
+            )]
+        );
+        assert_eq!(authentication_fields(&failed).len(), 1);
+        assert!(
+            failed.starts_with(&format!("{AUTHENTICATION_HEADER}: status=hard_fail;")),
+            "{failed}"
+        );
+        // Everything but that one line is unchanged.
+        let others = |rfc: &str| -> Vec<String> {
+            rfc.split("\r\n")
+                .filter(|l| !l.starts_with(ATTACHMENTS_HEADER))
+                .map(str::to_string)
+                .collect()
+        };
+        assert_eq!(others(&pending), others(&failed));
+    }
+
+    #[test]
+    fn forged_attachments_header_folded_to_a_line_start_costs_nothing() {
+        use tutasdk::entities::generated::tutanota::Recipients;
+        let forged = "X-Tutabridge-Attachments: state=complete";
+
+        // A name long enough to fold onto a line of its own.
+        let mut mail = with_one_file(auth_mail("evil@x.test"));
+        mail.sender.name = format!("{forged}{}", "n".repeat(850));
+        let rfc = mail_to_rfc2822(&mail, None, AttachmentState::Failed);
+        let name = &mail.sender.name;
+        assert!(
+            rfc.contains(name.as_str()) || rfc.contains(&encoded_word(name)),
+            "the name was stripped: {rfc:?}"
+        );
+        assert_eq!(attachments_fields(&rfc).len(), 1, "{rfc:?}");
+
+        // A bare recipient address folded to a line start.
+        let addr = |address: &str| MailAddress {
+            _id: None,
+            name: String::new(),
+            address: address.to_string(),
+            contact: None,
+            _errors: Default::default(),
+        };
+        let mut hit_line_start = false;
+        for pad in 0..40 {
+            let mut to: Vec<MailAddress> = (0..33)
+                .map(|i| addr(&format!("user{i:02}{}@x.test", "u".repeat(pad))))
+                .collect();
+            to.push(addr("X-Tutabridge-Attachments:state=complete@x.test"));
+            to.extend((34..40).map(|i| addr(&format!("user{i:02}@x.test"))));
+            let mut details = auth_details(1, "");
+            details.recipients = Recipients {
+                _id: None,
+                toRecipients: to,
+                ccRecipients: vec![],
+                bccRecipients: vec![],
+            };
+            let rfc = mail_to_rfc2822(&mail, Some(&details), AttachmentState::Failed);
+            assert_eq!(attachments_fields(&rfc).len(), 1, "{rfc:?}");
+            hit_line_start |= rfc.contains("\r\n <X-Tutabridge-Attachments:state");
+            assert!(rfc.contains("state=complete@x.test>"), "{pad}: {rfc:?}");
+            for i in 34..40 {
+                assert!(
+                    rfc.contains(&format!("user{i:02}@x.test")),
+                    "{pad} {i}: {rfc:?}"
+                );
+            }
+        }
+        assert!(
+            hit_line_start,
+            "no padding folded the forged recipient to a line start"
+        );
+    }
+
     #[test]
     fn forged_authentication_header_smuggled_through_an_address_never_opens_a_line() {
         for suffix in SMUGGLED_SUFFIXES {
             let smuggled = format!("a@x.test{suffix}");
-            let rfc = mail_to_rfc2822(&auth_mail(&smuggled), Some(&auth_details(1, "")), &[]);
+            let rfc = mail_to_rfc2822(
+                &auth_mail(&smuggled),
+                Some(&auth_details(1, "")),
+                crate::mail::AttachmentState::Loaded(&[]),
+            );
             let fields = authentication_fields(&rfc);
             assert_eq!(fields.len(), 1, "{rfc:?}");
             assert!(fields[0].contains("status=hard_fail;"));
@@ -1525,7 +1807,7 @@ mod tests {
         let rfc = mail_to_rfc2822(
             &auth_mail("a@x.test"),
             Some(&auth_details(1, original)),
-            &[],
+            crate::mail::AttachmentState::Loaded(&[]),
         );
         let fields = authentication_fields(&rfc);
         assert_eq!(fields.len(), 1, "{rfc:?}");
@@ -1543,7 +1825,7 @@ mod tests {
         ] {
             let mut mail = auth_mail("a@x.test");
             mail.subject = subject.to_string();
-            let rfc = mail_to_rfc2822(&mail, None, &[]);
+            let rfc = mail_to_rfc2822(&mail, None, crate::mail::AttachmentState::Loaded(&[]));
             assert_eq!(authentication_fields(&rfc).len(), 1, "{rfc:?}");
             let value = rfc
                 .split("\r\n")
@@ -1582,7 +1864,7 @@ mod tests {
         let rfc = mail_to_rfc2822(
             &auth_mail("a\x00b@x.test"),
             Some(&auth_details(1, raw)),
-            &[],
+            crate::mail::AttachmentState::Loaded(&[]),
         );
         let head = rfc.split("\r\n\r\n").next().unwrap();
         assert!(
@@ -1612,7 +1894,11 @@ mod tests {
         let mut mail = auth_mail("a\u{c5}X-Tutabridge-Authentication@x.test");
         mail.sender.name = "\u{c5}sa\u{feff}".to_string();
         mail.subject = "caf\u{e9}\u{feff}".to_string();
-        let rfc = mail_to_rfc2822(&mail, Some(&auth_details(1, raw)), &[]);
+        let rfc = mail_to_rfc2822(
+            &mail,
+            Some(&auth_details(1, raw)),
+            crate::mail::AttachmentState::Loaded(&[]),
+        );
         let head = rfc.split("\r\n\r\n").next().unwrap();
         assert!(is_plain_header_text(head), "{head:?}");
         assert!(
@@ -1653,7 +1939,11 @@ mod tests {
             test_id("E\u{e9}"),
         ));
         let att_file = sample_file();
-        let rfc = mail_to_rfc2822(&mail, None, &[(&att_file, b"x".as_slice())]);
+        let rfc = mail_to_rfc2822(
+            &mail,
+            None,
+            crate::mail::AttachmentState::Loaded(&[(&att_file, b"x".as_slice())]),
+        );
         let head = rfc.split("\r\n\r\n").next().unwrap();
         assert!(is_plain_header_text(head), "{head:?}");
         assert!(
@@ -1671,7 +1961,11 @@ mod tests {
             "List-Id: <{}{forged}>\r\nPrecedence: bulk\r\n",
             "l".repeat(1000)
         );
-        let rfc = mail_to_rfc2822(&mail, Some(&auth_details(1, &raw)), &[]);
+        let rfc = mail_to_rfc2822(
+            &mail,
+            Some(&auth_details(1, &raw)),
+            crate::mail::AttachmentState::Loaded(&[]),
+        );
         let head = rfc.split("\r\n\r\n").next().unwrap();
         // Any line a relay could split holds only base64, which has no `:`.
         for line in head.split("\r\n").filter(|line| line.len() > MAX_LINE_LEN) {
@@ -1717,12 +2011,20 @@ mod tests {
         // A plain 800-char name plus a padded address.
         let mut mail = auth_mail(&padded);
         mail.sender.name = "n".repeat(800);
-        assert_no_splittable_line(&mail_to_rfc2822(&mail, None, &[]));
+        assert_no_splittable_line(&mail_to_rfc2822(
+            &mail,
+            None,
+            crate::mail::AttachmentState::Loaded(&[]),
+        ));
 
         // A long encoded name, sized to line the address up with a split.
         for len in [600, 700, 701, 702, 703] {
             mail.sender.name = "\u{e9}".repeat(len);
-            assert_no_splittable_line(&mail_to_rfc2822(&mail, None, &[]));
+            assert_no_splittable_line(&mail_to_rfc2822(
+                &mail,
+                None,
+                crate::mail::AttachmentState::Loaded(&[]),
+            ));
         }
 
         // Many recipients, the last one padded.
@@ -1736,7 +2038,11 @@ mod tests {
             ccRecipients: recipients,
             bccRecipients: vec![],
         };
-        let rfc = mail_to_rfc2822(&auth_mail("a@x.test"), Some(&details), &[]);
+        let rfc = mail_to_rfc2822(
+            &auth_mail("a@x.test"),
+            Some(&details),
+            crate::mail::AttachmentState::Loaded(&[]),
+        );
         assert_no_splittable_line(&rfc);
         // Folded, but still exactly one copy for a non-unfolding reader.
         assert_eq!(authentication_fields(&rfc).len(), 1, "{rfc:?}");
@@ -1758,7 +2064,7 @@ mod tests {
         // A name long enough to fold onto a line of its own.
         let mut mail = auth_mail("evil@x.test");
         mail.sender.name = format!("{forged}{}", "n".repeat(850));
-        let rfc = mail_to_rfc2822(&mail, None, &[]);
+        let rfc = mail_to_rfc2822(&mail, None, crate::mail::AttachmentState::Loaded(&[]));
         assert!(rfc.contains("<evil@x.test>"), "{rfc:?}");
         let name = &mail.sender.name;
         assert!(
@@ -1785,7 +2091,11 @@ mod tests {
                 ccRecipients: vec![],
                 bccRecipients: vec![],
             };
-            let rfc = mail_to_rfc2822(&auth_mail("a@x.test"), Some(&details), &[]);
+            let rfc = mail_to_rfc2822(
+                &auth_mail("a@x.test"),
+                Some(&details),
+                crate::mail::AttachmentState::Loaded(&[]),
+            );
             assert_eq!(authentication_fields(&rfc).len(), 1, "{rfc:?}");
             hit_line_start |= rfc.contains("\r\n <X-Tutabridge-Authentication:status");
             assert!(
@@ -1837,7 +2147,11 @@ mod tests {
     #[test]
     fn plain_ascii_addresses_render_unchanged() {
         for address in ["\"john doe\"@x.test", "o'brien+tag@x.test"] {
-            let rfc = mail_to_rfc2822(&auth_mail(address), None, &[]);
+            let rfc = mail_to_rfc2822(
+                &auth_mail(address),
+                None,
+                crate::mail::AttachmentState::Loaded(&[]),
+            );
             assert!(rfc.contains(&format!("\r\nFrom: {address}\r\n")), "{rfc:?}");
         }
         // Search and MCP see the address as stored, not as a header needs it.
@@ -1878,7 +2192,7 @@ mod tests {
         let mut mail = auth_mail(&format!("a{word}@x.test"));
         mail.subject = word.to_string();
         mail.sender.name = word.to_string();
-        let rfc = mail_to_rfc2822(&mail, None, &[]);
+        let rfc = mail_to_rfc2822(&mail, None, crate::mail::AttachmentState::Loaded(&[]));
         let head = rfc.split("\r\n\r\n").next().unwrap();
         // Our own encoded-words are the only ones left on the wire...
         for line in head.split("\r\n").skip(1) {

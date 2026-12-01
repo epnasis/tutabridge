@@ -78,6 +78,30 @@ the top-level header block, the bridge wrote it and exactly one copy exists.
   load. For mail not fetched yet they show `status=unknown` (true, not a
   guess); a full-body FETCH (`BODY.PEEK[]`) always carries the real verdict.
 
+### `X-Tutabridge-Attachments` (issue #26)
+
+Every rendition's SECOND header (after the authentication one), e.g.
+`state=pending; files=2; served=0; since=1764500000000; v=1`. Same
+guarantee and stripper as `X-Tutabridge-Authentication`. `files` =
+`Mail.attachments.len()`, `served` = parts in this message.
+
+- `complete`: served == files (a mail listing none is always `complete`).
+- `mismatch`: the loader returned a different number (self-send cache).
+- `pending`: a transient load error; `since` = `mails.attachments_pending`
+  (omitted when unknown, i.e. the legacy `1`). The retry pass replaces the
+  rendition: `complete` on success, `failed` when it gives up.
+- `failed`: a permanent error, or the retry gave up. Never replaced.
+- `not-loaded`: not attempted (header-only placeholder before a body fetch,
+  MCP text extraction).
+
+`mail_to_rfc2822` takes an `AttachmentState`, with no default, so every
+caller says which. The pending mark is written BEFORE rendering
+(`sync::attachment_state`) so the rendition carries its time. When the
+retry finds no details to re-render with, `restamp_attachments_header`
+replaces only the header line on the rendition it has. Backup exports a
+cached `pending` rendition restamped `failed`: no retry reaches a backup
+file, and an existing file is never rewritten.
+
 ### IMAP SEARCH: an error, never a false answer
 
 `imap/search.rs` reads a SEARCH exactly or not at all (issue #16): any
@@ -209,7 +233,8 @@ Each prefetch cycle retries pending mails that have a body in memory,
 backing off 60s doubling to 6h, and gives up after 10 attempts or 3 days
 pending — the age survives restarts, the attempt count does not. Any fetch
 that gets every attachment, or finds no details, clears the flag. A
-permanent error keeps the body without attachments.
+permanent error keeps the body without attachments. Clients read the state
+in `X-Tutabridge-Attachments` (above).
 
 ## Testing
 
@@ -268,6 +293,28 @@ eight days. A restart does not help. The fix: cherry-pick our SDK patches
 onto a current `tutanota-release-*` tag, adapt the bridge to renamed APIs,
 redeploy. The log shows `ws connect failed: HTTP error: 474`, and
 `status.json` in the data dir carries the connection state for clients.
+
+### Deploying on this Mac
+
+The LaunchAgent `~/Library/LaunchAgents/com.tutabridge.plist` runs
+`~/.local/bin/tutabridge` (log: `~/Library/Logs/tutabridge.log`). Steps
+that worked on 2026-10-30:
+
+```bash
+cargo build --release
+/bin/cp -p ~/.local/bin/tutabridge ~/.local/bin/tutabridge.bak-<date>
+/bin/rm -f ~/.local/bin/tutabridge          # never overwrite in place
+/bin/cp target/release/tutabridge ~/.local/bin/tutabridge
+launchctl bootout gui/$(id -u)/com.tutabridge
+launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.tutabridge.plist
+```
+
+Observed, cause not established: copying over the existing file got the
+new process killed at launch (`load code signature error 2` in the system
+log). After a fresh copy, `launchctl kickstart -k` still got it killed
+(`OS_REASON_CODESIGNING`, "Launch Constraint Violation"), although
+`codesign --verify` passed and the binary ran from a shell. `bootout` +
+`bootstrap` started it. `cp` is aliased to `cp -i` in the login shell.
 
 ### Every rebuild re-asks the Keychain
 

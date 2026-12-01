@@ -7,7 +7,7 @@ use tokio::sync::{watch, RwLock};
 use tutasdk::entities::generated::tutanota::{Mail, MailDetails, TutanotaFile};
 
 use crate::labels::{LabelInfo, LabelRegistry};
-use crate::mail::{extract_body_text, mail_to_rfc2822, strip_html};
+use crate::mail::{extract_body_text, mail_to_rfc2822, strip_html, AttachmentState};
 use crate::store::{LocalStore, MailMetadata};
 use crate::tuta::{FolderInfo, MailBackend};
 
@@ -1068,6 +1068,7 @@ pub(crate) async fn prefetch_details(
         match result {
             Ok(Some(details)) => {
                 let mut attachments_pending = false;
+                let mut attachments_failed = false;
                 let attachments_owned = if mail.attachments.is_empty() {
                     Vec::new()
                 } else {
@@ -1075,6 +1076,7 @@ pub(crate) async fn prefetch_details(
                         Ok(atts) => atts,
                         Err(e) => {
                             attachments_pending = is_transient_attachment_error(&e);
+                            attachments_failed = !attachments_pending;
                             warn!(
                                 "Failed to load attachments for {}: {e} (will {})",
                                 mail._id
@@ -1095,10 +1097,17 @@ pub(crate) async fn prefetch_details(
                     .iter()
                     .map(|(f, d)| (f, d.as_slice()))
                     .collect();
-                let rfc2822 = mail_to_rfc2822(mail, Some(&details), &attachment_refs);
-                if let Some(id) = mail._id.as_ref() {
-                    let eid = id.element_id.to_string();
-
+                let eid = mail._id.as_ref().map(|id| id.element_id.to_string());
+                // Recorded before rendering: the rendition carries the time.
+                let state = attachment_state(
+                    local_store,
+                    eid.as_deref(),
+                    &attachment_refs,
+                    attachments_pending,
+                    attachments_failed,
+                );
+                let rfc2822 = mail_to_rfc2822(mail, Some(&details), state);
+                if let Some(eid) = eid {
                     if let Err(e) = local_store.write_eml(&eid, &rfc2822) {
                         warn!("Failed to cache eml {}: {}", eid, e);
                     }
@@ -1120,12 +1129,6 @@ pub(crate) async fn prefetch_details(
                     } else {
                         attachment_retry_history.remove(&eid);
                     }
-                    // Set or cleared: a re-render with all attachments ends a
-                    // pending state the database may still hold.
-                    if let Err(e) = local_store.set_attachments_pending(&eid, attachments_pending) {
-                        warn!("Failed to record attachments pending {}: {}", eid, e);
-                    }
-
                     store
                         .update_mail_details(
                             &folder.id,
@@ -1142,7 +1145,7 @@ pub(crate) async fn prefetch_details(
                 // `MailDetailsDraft` (legacy / malformed). Persist a
                 // headers-only `.eml` and mark the row done so we don't
                 // re-attempt every prefetch sweep.
-                let rfc2822 = mail_to_rfc2822(mail, None, &[]);
+                let rfc2822 = mail_to_rfc2822(mail, None, AttachmentState::NotLoaded);
                 if let Some(id) = mail._id.as_ref() {
                     let eid = id.element_id.to_string();
                     if let Err(e) = local_store.write_eml(&eid, &rfc2822) {
@@ -1183,16 +1186,23 @@ pub(crate) async fn prefetch_details(
                 Ok(Some(details)) => details,
                 // No details to render with: nothing a retry can add.
                 Ok(None) => {
+                    // The rendition must stop saying a retry will come. Only
+                    // mails with one are selected for this pass.
+                    let Some(rendition) = stored.rfc2822.as_deref() else {
+                        continue;
+                    };
+                    let rfc2822 = crate::mail::rfc2822::restamp_attachments_header(
+                        rendition,
+                        &stored.mail,
+                        AttachmentState::Failed,
+                    );
+                    if let Err(e) = local_store.write_eml(&eid, &rfc2822) {
+                        warn!("Failed to rewrite eml {}: {}", eid, e);
+                    }
                     if let Err(e) = local_store.set_attachments_pending(&eid, false) {
                         warn!("Failed to clear attachments pending {}: {}", eid, e);
                     }
-                    store
-                        .update_mail_rfc2822(
-                            &folder.id,
-                            &eid,
-                            stored.rfc2822.clone().unwrap_or_default(),
-                        )
-                        .await;
+                    store.update_mail_rfc2822(&folder.id, &eid, rfc2822).await;
                     attachment_retry_history.remove(&eid);
                     continue;
                 }
@@ -1227,7 +1237,8 @@ pub(crate) async fn prefetch_details(
             Ok(attachments) => {
                 let refs: Vec<(&TutanotaFile, &[u8])> =
                     attachments.iter().map(|(f, d)| (f, d.as_slice())).collect();
-                let rfc2822 = mail_to_rfc2822(&stored.mail, Some(details), &refs);
+                let rfc2822 =
+                    mail_to_rfc2822(&stored.mail, Some(details), AttachmentState::Loaded(&refs));
                 if let Err(e) = local_store.write_eml(&eid, &rfc2822) {
                     warn!("Failed to rewrite eml {}: {}", eid, e);
                 } else {
@@ -1260,23 +1271,19 @@ pub(crate) async fn prefetch_details(
                     "Attachment retry for {} failed permanently: {e} — giving up",
                     eid
                 );
-                // A mail first fetched on demand has its body only in
-                // memory: keep it, body-only, as prefetch does on a
-                // permanent failure. (A prefetched one is already on disk.)
-                if !local_store.has_eml(&eid) {
-                    if let Some(rfc) = stored.rfc2822.as_deref() {
-                        if let Err(e) = local_store.write_eml(&eid, rfc) {
-                            warn!("Failed to cache eml {}: {}", eid, e);
-                        } else {
-                            if let Err(e) = local_store.mark_has_details(&eid) {
-                                warn!("Failed to mark has_details {}: {}", eid, e);
-                            }
-                            if let Err(e) =
-                                local_store.index_body(&eid, &strip_html(body_html(details)))
-                            {
-                                warn!("Failed to index body {}: {}", eid, e);
-                            }
-                        }
+                // Re-rendered, body-only, saying so: the pending rendition
+                // promised a retry that will not come. Written to disk either
+                // way — a mail first fetched on demand had its body only in
+                // memory.
+                let rfc2822 = mail_to_rfc2822(&stored.mail, Some(details), AttachmentState::Failed);
+                if let Err(e) = local_store.write_eml(&eid, &rfc2822) {
+                    warn!("Failed to cache eml {}: {}", eid, e);
+                } else {
+                    if let Err(e) = local_store.mark_has_details(&eid) {
+                        warn!("Failed to mark has_details {}: {}", eid, e);
+                    }
+                    if let Err(e) = local_store.index_body(&eid, &strip_html(body_html(details))) {
+                        warn!("Failed to index body {}: {}", eid, e);
                     }
                 }
                 // Clear the pending flag so we don't keep retrying a
@@ -1284,16 +1291,39 @@ pub(crate) async fn prefetch_details(
                 if let Err(e) = local_store.set_attachments_pending(&eid, false) {
                     warn!("Failed to clear attachments pending {}: {}", eid, e);
                 }
-                store
-                    .update_mail_rfc2822(
-                        &folder.id,
-                        &eid,
-                        stored.rfc2822.clone().unwrap_or_default(),
-                    )
-                    .await;
+                store.update_mail_rfc2822(&folder.id, &eid, rfc2822).await;
                 attachment_retry_history.remove(&eid);
             }
         }
+    }
+}
+
+/// The attachment state of a rendition about to be built from a fresh load,
+/// with the pending mark recorded first: set or cleared (a complete load ends
+/// a pending state the database may still hold), and when pending, read back
+/// for the time it went pending. A bare 1 is the column's earlier boolean
+/// form: pending, time unknown.
+pub(crate) fn attachment_state<'a>(
+    local_store: &LocalStore,
+    element_id: Option<&str>,
+    loaded: &'a [(&'a TutanotaFile, &'a [u8])],
+    pending: bool,
+    failed: bool,
+) -> AttachmentState<'a> {
+    if let Some(eid) = element_id {
+        if let Err(e) = local_store.set_attachments_pending(eid, pending) {
+            warn!("Failed to record attachments pending {}: {}", eid, e);
+        }
+    }
+    if pending {
+        let since_ms = element_id
+            .and_then(|eid| local_store.attachments_pending_since(eid).ok().flatten())
+            .filter(|&since| since > 1);
+        AttachmentState::Pending { since_ms }
+    } else if failed {
+        AttachmentState::Failed
+    } else {
+        AttachmentState::Loaded(loaded)
     }
 }
 
