@@ -38,6 +38,20 @@ mismatch every `.eml.enc` is deleted and re-rendered as bodies are fetched
 persists — but only when its attachments loaded). Bump it whenever the
 emitted headers change.
 
+### `Message-ID` is a permanent reference: do not change its format
+
+`<listId.elementId@tutabridge.local>`, both ids assigned by Tuta's server.
+Clients store it as their lasting key for a mail (epnasis/aish#477), so a
+new format orphans everything they saved, and no cache version bump repairs
+that. Pinned by `message_id_is_a_permanent_reference_to_the_mail`.
+
+- Checked live 2026-12-16: unchanged across restarts, folder moves and the
+  recaches of 2026-10-30 and 2026-12-01; unique across the mailbox. UIDs are
+  not such a key: they change on a move or a UID table rebuild.
+- `SEARCH HEADER Message-ID` ignores case; clients may store it lowercased.
+- A draft edited over IMAP is a new mail with a new id.
+- The MCP `id` is the `elementId` half alone.
+
 ### `X-Tutabridge-Authentication` (issue #16)
 
 Every rendition's FIRST header, e.g. `status=hard_fail;

@@ -1930,6 +1930,37 @@ mod tests {
         }
     }
 
+    /// Clients store this id as their permanent reference to a mail
+    /// (epnasis/aish#477): changing its format orphans everything they saved.
+    #[test]
+    fn message_id_is_a_permanent_reference_to_the_mail() {
+        use tutasdk::IdTupleGenerated;
+        let mut mail = auth_mail("a@x.test");
+        mail._id = Some(IdTupleGenerated::new(
+            test_id("OList-1_a"),
+            test_id("OElem-2_b"),
+        ));
+        let details = auth_details(0, "Message-ID: <original@sender.test>\r\n");
+        let att_file = sample_file();
+        let parts = [(&att_file, b"x".as_slice())];
+
+        let before = mail_to_rfc2822(&mail, None, AttachmentState::NotLoaded);
+        let with_body = mail_to_rfc2822(&mail, Some(&details), AttachmentState::Loaded(&[]));
+        // What a move, a label or reading the mail changes on the entity.
+        mail.sets = vec![IdTupleGenerated::new(test_id("sets"), test_id("other"))];
+        mail.unread = !mail.unread;
+        let moved = mail_to_rfc2822(&mail, Some(&details), AttachmentState::Loaded(&parts));
+
+        for rfc in [before, with_body, moved] {
+            let head = rfc.split("\r\n\r\n").next().unwrap();
+            let ids: Vec<&str> = head
+                .split("\r\n")
+                .filter(|line| line.to_lowercase().starts_with("message-id:"))
+                .collect();
+            assert_eq!(ids, ["Message-ID: <OList-1_a.OElem-2_b@tutabridge.local>"]);
+        }
+    }
+
     #[test]
     fn server_ids_are_held_to_printable_ascii_too() {
         use tutasdk::IdTupleGenerated;
